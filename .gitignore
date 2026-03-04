@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local notebooks / editor
+.ipynb_checkpoints/
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Khiops local runtime / binaries
+.local_khiops/
+
+# Experiment outputs and generated reports
+outputs/
+*.log
+*.tmp
+*.bak
+khiops_report.json
+
+# Downloaded system packages / archives
+*.deb
+*.rpm
+*.zip
+
+# Optional: ignore local data dumps
+# data/
