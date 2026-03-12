@@ -17,6 +17,7 @@ env/
 .ipynb_checkpoints/
 .vscode/
 .idea/
+.claude/
 
 # OS files
 .DS_Store

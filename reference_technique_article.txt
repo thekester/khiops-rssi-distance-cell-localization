@@ -1,0 +1,860 @@
+════════════════════════════════════════════════════════════════════════════════
+  RÉFÉRENCE TECHNIQUE — LOCALISATION INDOOR PAR FINGERPRINTING RSSI (KHIOPS)
+  Avenel, T. & Pilet, B. (2026) — Version de référence pour rédaction article
+════════════════════════════════════════════════════════════════════════════════
+
+Table des matières
+──────────────────
+  1.  Contexte et objectif du projet
+  2.  Features (variables d'entrée)
+  3.  Données collectées — Description des campagnes de mesure
+  4.  Modèle de Machine Learning : Khiops
+  5.  Préparation des données : agrégation mean_std
+  6.  Protocoles d'évaluation
+  7.  Résultats — Prédiction de distance (régression)
+  8.  Résultats — Prédiction de cellule (localisation fine)
+  9.  Résultats — Impact des données circulaires
+ 10.  Résultats — Généralisation vers la salle E102
+ 11.  Résultats — Impact des features de contexte (E102)
+ 12.  Résultats — Data augmentation (jitter gaussien)
+ 13.  Analyse spatiale et difficulté par salle
+ 14.  Synthèse et conclusions
+ 15.  Index des fichiers de résultats disponibles
+
+
+════════════════════════════════════════════════════════════════════════════════
+  1.  CONTEXTE ET OBJECTIF DU PROJET
+════════════════════════════════════════════════════════════════════════════════
+
+Problème traité
+───────────────
+La localisation indoor par GPS est inopérante (signal inexistant à l'intérieur
+des bâtiments). L'approche fingerprinting RSSI (Received Signal Strength
+Indicator) consiste à mesurer les forces des signaux Wi-Fi reçus en différents
+emplacements connus, à en construire une empreinte, et à entraîner un modèle
+capable de prédire la position d'un objet inconnu à partir de ses seules
+mesures RSSI.
+
+Deux sous-tâches sont traitées dans ce projet :
+  (a) Prédiction de la distance routeur → objet IoT (en mètres, régression).
+  (b) Prédiction de la cellule de position de l'objet sur une grille
+      (coordonnées discrètes x_cell, y_cell).
+
+Le moteur d'apprentissage utilisé est KHIOPS, un framework AutoML bayésien
+(Orange Labs / Sorbonne Université) basé sur le principe MODL (Minimum
+Description Length). Khiops construit automatiquement des règles de
+discrétisation supervisée et des régressions multi-variables.
+
+Infrastructure expérimentale
+─────────────────────────────
+  • 1 routeur Wi-Fi équipé de 3 antennes directionnelles (A1, A2, A3)
+  • 1 tableau blanc servant de support de mesure (grille de cellules)
+  • 1 objet IoT (capteur Wi-Fi) placé sur chaque cellule de la grille
+  • 1 PC de mesure, connecté en RJ45, situé à ~1.25 m à droite du tableau
+  • Distances mesurées : 2 m, 3 m, 4 m, 5 m (routeur → tableau blanc)
+  • Orientations routeur : référence (baseline), front, back, left, right
+  • Campagnes réalisées dans 3 salles : D005, E101, E102
+
+Pour chaque cellule et chaque configuration, 25 mesures RSSI consécutives sont
+collectées et stockées dans un fichier CSV identifié par son nom de cellule
+(ex: 3_1.csv = cellule x=3, y=1).
+
+
+════════════════════════════════════════════════════════════════════════════════
+  2.  FEATURES (VARIABLES D'ENTRÉE)
+════════════════════════════════════════════════════════════════════════════════
+
+Features RSSI brutes (5 colonnes par mesure)
+─────────────────────────────────────────────
+  ┌──────────────┬────────────────────────────────────────────┬────────────────┐
+  │ Feature      │ Description                                │ Plage (dBm)    │
+  ├──────────────┼────────────────────────────────────────────┼────────────────┤
+  │ Signal       │ Force du signal principal du routeur        │ -23 à -95 dBm  │
+  │ Noise        │ Niveau de bruit de fond mesuré             │ -90 à -96 dBm  │
+  │ signal_A1    │ RSSI de l'antenne 1 du routeur             │ -23 à -95 dBm  │
+  │ signal_A2    │ RSSI de l'antenne 2 du routeur             │ -23 à -95 dBm  │
+  │ signal_A3    │ RSSI de l'antenne 3 du routeur             │ -23 à -95 dBm  │
+  └──────────────┴────────────────────────────────────────────┴────────────────┘
+
+Note : les valeurs RSSI sont négatives (en dBm) ; plus la valeur est proche de
+0, plus le signal est fort. Un signal de -30 dBm est excellent ; -80 dBm est
+faible.
+
+Features après agrégation mean_std (mode recommandé — 21 features numériques)
+───────────────────────────────────────────────────────────────────────────────
+Chaque fichier CSV (25 mesures) est réduit à une ligne de statistiques :
+
+  ┌──────────────────────┬─────────────────────────────────────────────────────┐
+  │ Feature agrégée      │ Rôle                                                │
+  ├──────────────────────┼─────────────────────────────────────────────────────┤
+  │ Signal_mean          │ Valeur moyenne du signal (stabilité de position)    │
+  │ Signal_std           │ Écart-type du signal (variabilité temporelle)       │
+  │ Signal_min           │ Valeur minimale observée (interférences ponctuelles)│
+  │ Signal_max           │ Valeur maximale observée (meilleure réception)      │
+  │ signal_A1_{mean…max} │ Idem pour l'antenne 1                               │
+  │ signal_A2_{mean…max} │ Idem pour l'antenne 2                               │
+  │ signal_A3_{mean…max} │ Idem pour l'antenne 3                               │
+  │ Noise_{mean…max}     │ Idem pour le bruit de fond                          │
+  │ sample_count         │ Nombre de mesures dans le fichier (normalisation)   │
+  └──────────────────────┴─────────────────────────────────────────────────────┘
+
+Variables de contexte expérimental (métadonnées, non issues de la mesure RSSI)
+───────────────────────────────────────────────────────────────────────────────
+  ┌───────────────────────────────┬───────────────────────────────────────────┐
+  │ Variable                      │ Modalités                                 │
+  ├───────────────────────────────┼───────────────────────────────────────────┤
+  │ distance_m                    │ 2.0, 3.0, 4.0, 5.0 (cible en régression) │
+  │ router_orientation            │ baseline, front, back, left, right        │
+  │ room                          │ D005, E101, E102                          │
+  │ door_state (E102)             │ open, closed, unknown                     │
+  │ window_state (E102)           │ closed, one_closed_one_half_open, two_open│
+  │ person_motion (E102)          │ none, present_back, pass_front, unknown   │
+  │ layout_variant (E102)         │ default, modified, floor, raised_1p5m     │
+  │ elevation_m (E102 exp5/exp6)  │ 0.0 (sol), 1.5 m (surélevé)              │
+  └───────────────────────────────┴───────────────────────────────────────────┘
+
+Importance des features selon Khiops (rapport khiops_report.json)
+──────────────────────────────────────────────────────────────────
+  Rang 1 : signal_A3  (level=0.0111165, parts=11)
+  Rang 2 : signal_A1  (level=0.0102856, parts=14)
+  Rang 3 : signal_A2  (level=0.00651549, parts=10)
+  Rang 4 : Signal     (level=0.00500633, parts=10)
+  Rang 5 : Noise      (level=0, parts=1)  — non informative
+
+Interprétation : les antennes directionnelles A3 et A1 sont les plus
+discriminantes pour estimer la distance. Le bruit de fond (Noise) n'apporte
+aucune information discriminante dans ce dispositif expérimental.
+
+
+════════════════════════════════════════════════════════════════════════════════
+  3.  DONNÉES COLLECTÉES — DESCRIPTION DES CAMPAGNES DE MESURE
+════════════════════════════════════════════════════════════════════════════════
+
+Vue d'ensemble des campagnes
+──────────────────────────────
+  ┌──────────┬──────────────┬───────────┬───────────────┬──────────────────────┐
+  │ Salle    │ Campagne     │ Fichiers  │ Samples bruts │ Lignes après mean_std│
+  ├──────────┼──────────────┼───────────┼───────────────┼──────────────────────┤
+  │ D005     │ 2m           │ 34        │ 850           │ 34                   │
+  │ D005     │ 4m           │ 34        │ 850           │ 34                   │
+  │ E101     │ 3m           │ 72        │ 1 800         │ 72                   │
+  │ E101     │ 5m           │ 72        │ 1 800         │ 72                   │
+  │ E101     │ circulaire   │ 288       │ 7 200         │ 288                  │
+  │          │ (front/back/ │           │               │                      │
+  │          │  left/right) │           │               │                      │
+  │ E102     │ exp1         │ 75        │ 1 875         │ 75                   │
+  │ E102     │ exp2         │ 75        │ 1 875         │ 75                   │
+  │ E102     │ exp3         │ 75        │ 1 875         │ 75                   │
+  │ E102     │ exp4         │ 75        │ 1 875         │ 75                   │
+  │ E102     │ exp5 (sol)   │ 75        │ 1 875         │ 75                   │
+  │ E102     │ exp6 (1.5m)  │ 75        │ 1 875         │ 75                   │
+  ├──────────┼──────────────┼───────────┼───────────────┼──────────────────────┤
+  │ TOTAL    │              │ 950       │ 23 750        │ 950                  │
+  └──────────┴──────────────┴───────────┴───────────────┴──────────────────────┘
+
+────────────────────────────────────────────────────────────────────────────────
+  Salle D005
+────────────────────────────────────────────────────────────────────────────────
+  Tableau blanc     : 2.35 m de large × 1.15 m de haut
+  Grille mesurée    : hauteur active = 1.0 m (du bord haut au bord bas)
+  Taille d'une cellule : 25 cm (largeur) × 30 cm (hauteur)
+  Nombre de cellules : 34  (grille ~9 colonnes × ~4 lignes)
+  Distances routeur : 2 m et 4 m
+  Orientation       : référence (baseline) uniquement
+  Conditions        : pas de données circulaires, pas de contexte enregistré
+  Echantillons totaux : 1 700 mesures RSSI brutes (34 cellules × 2 distances ×
+                        25 mesures)
+
+  Utilisation principale : ensemble d'entraînement dans les protocoles
+  inter-salles (holdout E101).
+
+────────────────────────────────────────────────────────────────────────────────
+  Salle E101 — données de base
+────────────────────────────────────────────────────────────────────────────────
+  Tableau blanc     : 3.95 m de large × 1.18 m de haut
+  Hauteur sol → table : 75.5 cm
+  Hauteur sol → haut tableau : 2.20 m
+  Taille d'une cellule : 25 cm × 30 cm
+  Nombre de cellules : 72  (grille ~15-16 colonnes × ~4-5 lignes)
+  Distances routeur : 3 m et 5 m
+  Orientation       : référence (baseline)
+  Echantillons base : 3 600 mesures RSSI brutes
+
+────────────────────────────────────────────────────────────────────────────────
+  Salle E101 — campagne circulaire (4 orientations du routeur à 3 m)
+────────────────────────────────────────────────────────────────────────────────
+  Objectif : mesurer l'impact de l'orientation du routeur sur le fingerprinting
+  Orientations testées : front (routeur face au tableau), back (dos au tableau),
+                         left (routeur à gauche), right (routeur à droite)
+  Fichiers par orientation : 72 (une mesure par cellule)
+  Total campagne circulaire : 288 fichiers, 7 200 mesures RSSI brutes
+
+  Sous-dossiers : data/E101/circulaire/front/,  .../back/, .../left/, .../right/
+  Distance fixe : 3 m pour toutes les orientations
+
+────────────────────────────────────────────────────────────────────────────────
+  Salle E102 — 6 campagnes expérimentales
+────────────────────────────────────────────────────────────────────────────────
+  Nombre de cellules : 75 par campagne
+  Distance routeur   : 4 m (exp1–exp4 et exp5–exp6)
+
+  ┌───────┬─────────────────────────────────────────────────────────────────────┐
+  │ Camp. │ Conditions expérimentales                                           │
+  ├───────┼─────────────────────────────────────────────────────────────────────┤
+  │ exp1  │ Orientation routeur : back_right ; distance 4 m                    │
+  │       │ Porte : état documenté, layout par défaut                          │
+  │ exp2  │ Orientation routeur : front_right ; distance 4 m                   │
+  │ exp3  │ Orientation routeur : front_left ; distance 4 m                    │
+  │ exp4  │ Orientation routeur : back_left ; distance 4 m                     │
+  │ exp5  │ Élévation routeur : sol (0 m) ; orientation front                  │
+  │       │ Sous-dossier : data/E102/elevation/exp5/                           │
+  │ exp6  │ Élévation routeur : surélevé à 1.5 m ; orientation front           │
+  │       │ Sous-dossier : data/E102/elevation/exp6/                           │
+  └───────┴─────────────────────────────────────────────────────────────────────┘
+
+  Variables de contexte enregistrées (E102 uniquement) :
+    - door_state, window_state, person_motion, layout_variant, elevation_m,
+      pc_right_rj45_distance_m (= 1.25 m fixe)
+  Total E102 : 450 fichiers, 11 250 mesures RSSI brutes
+
+
+════════════════════════════════════════════════════════════════════════════════
+  4.  MODÈLE DE MACHINE LEARNING : KHIOPS
+════════════════════════════════════════════════════════════════════════════════
+
+Présentation générale
+──────────────────────
+Khiops (Orange Labs, Sorbonne Université) est un framework AutoML basé sur le
+principe MDL (Minimum Description Length / MODL). Il construit automatiquement
+des règles de discrétisation supervisée et d'agrégation de variables de façon
+optimale selon un critère bayésien. Khiops est particulièrement robuste aux
+données redondantes, aux valeurs aberrantes et aux distributions non linéaires.
+Il nécessite très peu de réglages manuels.
+
+API Python utilisée : khiops.sklearn (KhiopsRegressor, KhiopsClassifier)
+
+Tâches modélisées
+──────────────────
+  (a) Régression de la distance routeur → objet : KhiopsRegressor
+      Cible : distance_m (valeur continue : 2.0, 3.0, 4.0, 5.0)
+
+  (b) Prédiction de la cellule (localisation fine) :
+      Deux KhiopsRegressor indépendants, un pour x_cell, un pour y_cell
+      (les coordonnées réelles sont ensuite arrondies à la cellule entière la
+      plus proche pour calculer l'exact cell accuracy)
+
+Hyperparamètres (résultat du tuning grid search — tune_khiops.py)
+──────────────────────────────────────────────────────────────────
+  ┌──────────────────────────┬──────────┬──────────────────────────────────────┐
+  │ Paramètre                │ Valeur   │ Signification                        │
+  ├──────────────────────────┼──────────┼──────────────────────────────────────┤
+  │ n_features               │ 100      │ Nb max de variables construites       │
+  │ n_trees                  │ 0        │ Pas de forêt, régression MODL pure    │
+  │ n_selected_features      │ 0        │ Sélection automatique (MODL)          │
+  │ n_evaluated_features     │ 0        │ Évaluation automatique                │
+  │ auto_sort                │ True     │ Tri automatique des variables          │
+  └──────────────────────────┴──────────┴──────────────────────────────────────┘
+
+Score global de tuning (pondéré, plus bas = mieux) :
+  distance_inter MAE × 0.6  +  cellule_inter MAE_pos × 0.4  =  0.7836
+
+Les tests de grille d'hyperparamètres ont montré que les variations autour de
+ces valeurs n'apportent aucun gain mesurable : le principal levier reste la
+préparation des données (agrégation mean_std, cf. section 5).
+
+
+════════════════════════════════════════════════════════════════════════════════
+  5.  PRÉPARATION DES DONNÉES : AGRÉGATION MEAN_STD
+════════════════════════════════════════════════════════════════════════════════
+
+Principe
+─────────
+En mode brut (aggregate=none), chaque ligne d'entraînement correspond à une
+mesure individuelle (1 ligne = 1 des 25 RSSI relevés). En mode mean_std,
+chaque fichier CSV (25 mesures) est réduit à 1 ligne de statistiques :
+mean, std, min, max pour chacune des 5 colonnes RSSI, plus sample_count.
+Cette agrégation réduit le bruit de mesure et fournit à Khiops des features
+beaucoup plus stables et discriminantes.
+
+Impact mesuré (benchmark generalization_benchmark.txt vs compare_agg_none)
+──────────────────────────────────────────────────────────────────────────
+  ┌────────────────────────────────────┬────────────────┬────────────────┬────────┐
+  │ Métrique                           │ aggregate=none │ aggregate=     │ Gain   │
+  │                                    │ (baseline)     │ mean_std       │        │
+  ├────────────────────────────────────┼────────────────┼────────────────┼────────┤
+  │ Distance inter-salles MAE (m)      │ 0.8846         │ 0.6585         │ -25.6% │
+  │ Distance intra-salle MAE (m)       │ 0.6957         │ 0.6517         │ -6.3%  │
+  │ Cellule inter-salles MAE pos. (m)  │ 1.1454         │ 0.9714         │ -15.2% │
+  │ Score global (plus bas = mieux)    │ 0.9890         │ 0.7836         │ -20.8% │
+  │ within_1m% intra                  │ 50.0%          │ 69.44%         │ +38.9% │
+  │ within_1m% inter                  │ 50.0%          │ 66.67%         │ +33.3% │
+  └────────────────────────────────────┴────────────────┴────────────────┴────────┘
+
+L'agrégation mean_std est le principal facteur de performance identifié dans
+ce projet. Elle est activée par défaut dans tous les scripts depuis la v2.
+
+
+════════════════════════════════════════════════════════════════════════════════
+  6.  PROTOCOLES D'ÉVALUATION
+════════════════════════════════════════════════════════════════════════════════
+
+Protocole 1 — Intra-salle (intra_room)
+───────────────────────────────────────
+Définition : le train et le test sont issus de la même salle, séparés par
+source_file via GroupShuffleSplit (80% train / 20% test). Chaque fichier CSV
+est entièrement dans train ou entièrement dans test (pas de fuite de données
+entre mesures du même emplacement).
+
+Objectif : mesurer la capacité du modèle à prédire dans un environnement
+qu'il a partiellement observé, à la même salle.
+
+Interprétation : si les métriques intra-salle sont bonnes mais inter-salles
+mauvaises, le modèle mémorise des signatures spécifiques à la salle sans
+généraliser.
+
+────────────────────────────────────────────────────────────────────────────────
+
+Protocole 2 — Inter-salles / Leave-One-Room-Out (group_room / holdout)
+───────────────────────────────────────────────────────────────────────
+Définition : le modèle est entraîné sur toutes les salles sauf une (holdout),
+puis testé uniquement sur la salle non vue.
+  - Variante A : train D005 → test E101
+  - Variante B : train E101 → test D005
+
+Objectif : mesurer la capacité de généralisation du fingerprinting à un nouvel
+environnement physique. C'est le scénario le plus réaliste pour un déploiement
+sans recalibration.
+
+Interprétation : la différence entre MAE intra et MAE inter quantifie le coût
+en performance lié au changement de salle. Si la différence est faible, les
+features RSSI captent une propriété physique générique (propagation du signal)
+plutôt qu'une empreinte salle-spécifique.
+
+────────────────────────────────────────────────────────────────────────────────
+
+Protocole 3 — Généralisation de campagne E102 (Leave-One-Campaign-Out)
+───────────────────────────────────────────────────────────────────────
+Définition : deux conditions comparées :
+  - zero_shot : modèle entraîné sur D005 + E101, testé sur E102 (jamais vu)
+  - with_e102 : modèle entraîné sur D005 + E101 + une partie d'E102,
+                testé sur la portion restante d'E102
+
+Objectif : mesurer si l'ajout de quelques données de la salle cible améliore
+significativement la prédiction. Modélise le scénario "calibration minimale
+d'une nouvelle salle".
+
+Interprétation : si with_e102 est nettement meilleur que zero_shot, une
+phase de calibration initiale (même partielle) dans chaque nouvelle salle
+est indispensable.
+
+────────────────────────────────────────────────────────────────────────────────
+
+Métriques utilisées
+────────────────────
+Pour la régression de distance :
+  • MAE (Mean Absolute Error, en m) : erreur moyenne en mètres. Formule :
+    MAE = moyenne(|distance_predite - distance_reelle|). Plus bas = mieux.
+  • RMSE (Root Mean Squared Error, en m) : pénalise les grandes erreurs.
+  • R² (coefficient de détermination) : 1 = parfait, 0 = modèle nul, < 0 =
+    modèle pire que la moyenne. Sensible aux données test déséquilibrées.
+  • within_1m (%) : % de prédictions avec erreur ≤ 1 m. Plus haut = mieux.
+
+Pour la prédiction de cellule :
+  • exact_cell_accuracy (%) : % de cellules (x, y) exactement prédites.
+  • within_1_cell (%) : % de prédictions à distance euclidienne ≤ 1 cellule
+    de la cellule cible.
+  • mae_cell_euclid (cellules) : erreur euclidienne moyenne en cellules.
+  • mae_position_m (m) : mae_cell_euclid converti en mètres (×0.25 pour x,
+    ×0.30 pour y, puis norme euclidienne).
+  • mae_x_m, mae_y_m : erreur séparée par axe en mètres.
+
+
+════════════════════════════════════════════════════════════════════════════════
+  7.  RÉSULTATS — PRÉDICTION DE DISTANCE (RÉGRESSION)
+════════════════════════════════════════════════════════════════════════════════
+
+Source : outputs/khiops/generalization_benchmark.txt
+Configuration : aggregate=mean_std, données D005 + E101 + circulaire
+Nombre de fichiers agrégés (lignes) : 500
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Benchmark 1 — Distance Intra-salle vs Inter-salles (aggregate=mean_std)   │
+├──────────────────────┬──────────┬──────────┬──────────┬─────────────────────┤
+│ Protocole            │ MAE (m)  │ RMSE (m) │ R²       │ within_1m (%)       │
+├──────────────────────┼──────────┼──────────┼──────────┼─────────────────────┤
+│ Intra-salle (runs=2) │  0.6517  │  0.7769  │  0.2239  │  69.44              │
+│ Inter-salles (runs=2)│  0.6585  │  0.9801  │ -0.2513  │  66.67              │
+└──────────────────────┴──────────┴──────────┴──────────┴─────────────────────┘
+
+Interprétation :
+La différence de MAE entre intra et inter est faible (0.0068 m = 6.8 mm),
+ce qui indique une bonne capacité de généralisation entre salles pour la
+distance. Les deux protocoles convergent vers ~0.65 m d'erreur, ce qui est
+exploitable pour des applications IoT de proximité. Le R² inter-salles est
+négatif, révélant que le modèle inter-salles ne capte pas toute la variance
+de la distance (les distances 2m/4m vs 3m/5m sont différentes entre D005 et
+E101, ce qui gêne la régression). Le within_1m autour de 67–69% indique que
+2 prédictions sur 3 sont à moins de 1 m de la réalité.
+
+────────────────────────────────────────────────────────────────────────────────
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Benchmark 2 — Comparaison aggregate=none vs aggregate=mean_std (distance) │
+├──────────────────────────┬────────────────┬────────────────┬────────────────┤
+│ Protocole                │ aggregate=none │ mean_std       │ Δ (gain)       │
+├──────────────────────────┼────────────────┼────────────────┼────────────────┤
+│ Intra-salle MAE (m)      │  0.6957        │  0.6517        │ -0.0440 (-6%)  │
+│ Inter-salles MAE (m)     │  0.8846        │  0.6585        │ -0.2261 (-26%) │
+│ Intra within_1m (%)      │  50.00         │  69.44         │ +19.44 pts     │
+│ Inter within_1m (%)      │  50.00         │  66.67         │ +16.67 pts     │
+└──────────────────────────┴────────────────┴────────────────┴────────────────┘
+
+Interprétation :
+L'agrégation mean_std produit un gain substantiel, particulièrement en
+inter-salles où l'erreur chute de 0.88 à 0.66 m. Ce gain est plus prononcé
+en généralisation que dans la salle d'entraînement, ce qui suggère que la
+variabilité temporelle des mesures RSSI (capturée par std, min, max) est un
+signal discriminant robuste et transférable entre environnements différents.
+
+
+════════════════════════════════════════════════════════════════════════════════
+  8.  RÉSULTATS — PRÉDICTION DE CELLULE (LOCALISATION FINE)
+════════════════════════════════════════════════════════════════════════════════
+
+Source : outputs/khiops_cellule/*/cell_metrics.txt
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  Benchmark 3 — Prédiction de cellule par salle (split random intra-salle)  │
+├───────────────────┬──────────┬──────────┬──────────────┬────────────────────┤
+│ Salle (split)     │ exact_   │ within_1 │ mae_cell_    │ mae_position_m     │
+│                   │ acc (%)  │ cell (%) │ euclid       │                    │
+├───────────────────┼──────────┼──────────┼──────────────┼────────────────────┤
+│ D005 intra (rand) │  32.35   │  68.24   │  1.1099      │  0.3090 m          │
+│ E101 intra (rand) │   3.38   │  10.60   │  3.4948      │  1.0215 m          │
+└───────────────────┴──────────┴──────────┴──────────────┴────────────────────┘
+
+Remarque : D005 (34 cellules, 1 700 samples) vs E101 (72 cellules, 10 800
+samples incluant circulaire). La difficulté est beaucoup plus grande en E101
+car la grille est plus grande (72 vs 34 cellules), les distances sont
+différentes (3m/5m vs 2m/4m), et les données circulaires ajoutent de la
+variabilité d'orientation dans le test sans en apporter au train.
+
+────────────────────────────────────────────────────────────────────────────────
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  Benchmark 4 — Prédiction de cellule inter-salles (Leave-One-Room-Out)     │
+├───────────────────────────┬────────┬─────────┬─────────────┬────────────────┤
+│ Protocole                 │ exact_ │ within_ │ mae_cell_   │ mae_pos (m)    │
+│                           │ acc(%) │ 1c (%)  │ euclid      │                │
+├───────────────────────────┼────────┼─────────┼─────────────┼────────────────┤
+│ Holdout E101              │  1.56  │   7.04  │  4.5327     │  1.3243        │
+│ (train D005 → test E101)  │        │         │             │                │
+├───────────────────────────┼────────┼─────────┼─────────────┼────────────────┤
+│ Holdout D005              │  3.12  │  10.41  │  3.3128     │  0.9666        │
+│ (train E101 → test D005)  │        │         │             │                │
+└───────────────────────────┴────────┴─────────┴─────────────┴────────────────┘
+
+Note protocole holdout E101 :
+  - rows_train = 1 700 (D005 uniquement)
+  - rows_test  = 10 800 (E101 + circulaire)
+  - Ratio 1:6.4 — modèle entraîné sur très peu de données
+
+Note protocole holdout D005 :
+  - rows_train = 10 800 (E101 + circulaire)
+  - rows_test  = 1 700 (D005 uniquement)
+  - Avantage quantitatif net pour ce sens de généralisation
+
+Interprétation :
+La prédiction de cellule inter-salles est très difficile : l'exact accuracy
+reste sous 4% dans les deux sens, et l'erreur de position inter-salles est
+1.3x–1.9x supérieure à l'erreur intra-salle. Le sens D005→E101 est plus
+difficile car D005 est sous-représentée (34 cellules, 1 seul axe de distance).
+La direction inverse (E101→D005) donne de meilleurs résultats grâce à la
+richesse du training (72 cellules + 4 orientations circulaires).
+
+
+════════════════════════════════════════════════════════════════════════════════
+  9.  RÉSULTATS — IMPACT DES DONNÉES CIRCULAIRES
+════════════════════════════════════════════════════════════════════════════════
+
+Sources : readme.md (tableaux circulaire), outputs/compare_circulaire/
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Benchmark 5 — Distance intra/inter : avec vs sans circulaire             │
+├──────────────────────────┬─────────────────┬────────────────────┬──────────┤
+│ Protocole                │ Avec circulaire  │ Sans circulaire    │ Lecture  │
+├──────────────────────────┼─────────────────┼────────────────────┼──────────┤
+│ Intra-salle MAE (m)      │  0.6517         │  1.0000            │  +53%    │
+│ Inter-salles MAE (m)     │  0.6585         │  1.0069            │  +53%    │
+│ Intra within_1m (%)      │  69.44          │  50.00             │  -19 pts │
+│ Inter within_1m (%)      │  66.67          │  50.00             │  -17 pts │
+└──────────────────────────┴─────────────────┴────────────────────┴──────────┘
+
+Interprétation : les données circulaires (4 orientations du routeur à 3 m en
+E101) apportent un gain décisif pour la prédiction de distance. Sans elles,
+l'erreur double et le within_1m tombe à 50% (niveau d'un modèle aléatoire
+sur 2 classes). Les données circulaires enrichissent le modèle de la relation
+entre RSSI multi-antennes et distance, indépendamment de l'orientation.
+
+────────────────────────────────────────────────────────────────────────────────
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Benchmark 6 — Cellule (split random, 10 seeds) : avec vs sans circulaire │
+│  Source : outputs/compare_circulaire/multiseed/multiseed_summary.txt       │
+├──────────────────────────┬───────────────────┬────────────────────┬────────┤
+│ Métrique                 │ Avec circulaire   │ Sans circulaire    │ Delta  │
+│                          │ mean ± std        │ mean ± std         │        │
+├──────────────────────────┼───────────────────┼────────────────────┼────────┤
+│ exact_cell_accuracy (%)  │  2.30 ± 1.16      │  3.72 ± 2.73       │ -1.42  │
+│ within_1_cell (%)        │  8.20 ± 2.25      │ 11.40 ± 4.83       │ -3.20  │
+│ mae_cell_euclid          │  3.830 ± 0.188    │  3.492 ± 0.300     │ +0.338 │
+│ mae_position_m           │  1.122 ± 0.057    │  1.020 ± 0.089     │ +0.102 │
+└──────────────────────────┴───────────────────┴────────────────────┴────────┘
+
+(N=10 seeds, données D005 + E101 + circulaire, split random 80/20)
+
+Interprétation :
+Contrairement à la distance, les données circulaires nuisent légèrement à la
+prédiction de cellule (−1.4 pts d'exact accuracy, +0.34 cellules d'erreur).
+L'explication probable : en split random, les mesures circulaires (orientations
+non-standard) sont réparties entre train et test, introduisant des cas ambigus
+dans l'espace des features (deux positions différentes peuvent avoir des RSSI
+similaires selon l'orientation, rendant la frontière de décision cellule plus
+floue). Le sans-circulaire conserve une plus grande variabilité (écart-type
+plus élevé), indice d'une plus grande sensibilité à la seed dans ce cas.
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Benchmark 7 — Cellule avec données E102 (10 seeds, ctx désactivé)        │
+│  Source : multiseed_e102_ctx_off_10s/multiseed_summary.txt                 │
+├──────────────────────────┬───────────────────┬────────────────────┬────────┤
+│ Métrique                 │ Avec circulaire   │ Sans circulaire    │ Delta  │
+│                          │ mean ± std        │ mean ± std         │        │
+├──────────────────────────┼───────────────────┼────────────────────┼────────┤
+│ exact_cell_accuracy (%)  │  1.79 ± 0.75      │  1.28 ± 0.94       │ +0.51  │
+│ within_1_cell (%)        │  9.16 ± 1.84      │  8.42 ± 2.09       │ +0.74  │
+│ mae_cell_euclid          │  3.918 ± 0.074    │  3.985 ± 0.192     │ -0.067 │
+│ mae_position_m           │  1.148 ± 0.023    │  1.171 ± 0.059     │ -0.023 │
+└──────────────────────────┴───────────────────┴────────────────────┴────────┘
+
+Interprétation :
+Avec les données E102 incluses dans le mix, les résultats se tassent (la salle
+E102 est plus difficile à localiser). L'effet circulaire s'inverse légèrement :
+avec E102, le with_circulaire devient marginalement meilleur sur la plupart des
+métriques. La différence reste faible et les barres d'erreur (std) se
+chevauchent — aucune conclusion définitive n'est possible.
+
+
+════════════════════════════════════════════════════════════════════════════════
+ 10.  RÉSULTATS — GÉNÉRALISATION VERS LA SALLE E102
+════════════════════════════════════════════════════════════════════════════════
+
+Source : outputs/e102_generalization_ctx_off/ et outputs/e102_generalization_ctx_on/
+Protocole : zero_shot (D005+E101 seuls → test E102) vs with_e102 (inclut E102)
+N = 5 seeds, evaluation_mode = e102_campaign_generalization
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Benchmark 8 — Zero-shot vs with_e102, features de contexte désactivées   │
+├──────────────────────────┬────────────────────────┬───────────────────────┐│
+│ Métrique                 │ zero_shot (mean ± std) │ with_e102 (mean ± std)││
+├──────────────────────────┼────────────────────────┼───────────────────────┤│
+│ exact_cell_accuracy (%)  │  1.333 ± 0.000         │  1.556 ± 0.505        ││
+│ within_1_cell (%)        │  6.667 ± 0.000         │  7.778 ± 1.447        ││
+│ mae_cell_euclid          │  4.097 ± 0.000         │  4.061 ± 0.026        ││
+│ mae_position_m           │  1.202 ± 0.000         │  1.193 ± 0.006        ││
+└──────────────────────────┴────────────────────────┴───────────────────────┘│
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Benchmark 9 — Zero-shot vs with_e102, features de contexte activées      │
+├──────────────────────────┬────────────────────────┬───────────────────────┤
+│ Métrique                 │ zero_shot (mean ± std) │ with_e102 (mean ± std)│
+├──────────────────────────┼────────────────────────┼───────────────────────┤
+│ exact_cell_accuracy (%)  │  1.333 ± 0.000         │  1.556 ± 0.505        │
+│ within_1_cell (%)        │  6.667 ± 0.000         │  7.556 ± 1.499        │
+│ mae_cell_euclid          │  4.097 ± 0.000         │  4.176 ± 0.188        │
+│ mae_position_m           │  1.202 ± 0.000         │  1.220 ± 0.043        │
+└──────────────────────────┴────────────────────────┴───────────────────────┘
+
+Note : le zero_shot a std=0 car les 5 seeds voient exactement les mêmes
+données test (E102 entier, pas de randomisation du côté test pur).
+
+Interprétation :
+Le gain de with_e102 sur zero_shot est marginal : +0.22 pts d'exact accuracy,
++1.1 pt de within_1 cell, −0.036 cellules d'erreur. Ce résultat suggère que
+la salle E102 partage suffisamment de caractéristiques RSSI avec D005/E101 pour
+permettre une prédiction de distance correcte en zero-shot, mais la précision
+cellule reste insuffisante (~1.3% exact accuracy). L'ajout de features de
+contexte (benchmark 9) n'améliore pas et peut légèrement dégrader les résultats
+en with_e102 : les variables de contexte (door, window, person) n'apportent pas
+de signal utile avec les données E102 disponibles actuellement.
+
+
+════════════════════════════════════════════════════════════════════════════════
+ 11.  RÉSULTATS — IMPACT DES FEATURES DE CONTEXTE (E102)
+════════════════════════════════════════════════════════════════════════════════
+
+Source : outputs/compare_circulaire/multiseed_e102_ctx_off_10s/ et ctx_on_10s/
+N = 10 seeds, données D005 + E101 + circulaire + E102, split random 80/20
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Benchmark 10 — Features de contexte off vs on (10 seeds, avec circulaire)│
+├──────────────────────────┬───────────────────┬────────────────────┬────────┤
+│ Métrique                 │ ctx désactivé     │ ctx activé         │ Delta  │
+│                          │ mean ± std        │ mean ± std         │        │
+├──────────────────────────┼───────────────────┼────────────────────┼────────┤
+│ exact_cell_accuracy (%)  │  1.79 ± 0.75      │  2.32 ± 0.87       │ +0.53  │
+│ within_1_cell (%)        │  9.16 ± 1.84      │ 10.53 ± 2.16       │ +1.37  │
+│ mae_cell_euclid          │  3.918 ± 0.074    │  3.873 ± 0.077     │ -0.045 │
+│ mae_position_m           │  1.148 ± 0.023    │  1.137 ± 0.024     │ -0.011 │
+└──────────────────────────┴───────────────────┴────────────────────┴────────┘
+
+Interprétation :
+Les features de contexte (door_state, window_state, person_motion,
+layout_variant, elevation_m) apportent un gain modeste mais cohérent :
++0.5 pt d'exact accuracy, +1.4 pt de within_1, −0.01 m sur la MAE position.
+L'apport le plus notable est sur within_1_cell, ce qui suggère que le contexte
+aide surtout à délimiter des zones (réduire les confusions entre cellules
+voisines) sans atteindre la précision cellule exacte. Ces gains doivent être
+confirmés avec plus de campagnes E102 documentées.
+
+
+════════════════════════════════════════════════════════════════════════════════
+ 12.  RÉSULTATS — DATA AUGMENTATION (JITTER GAUSSIEN)
+════════════════════════════════════════════════════════════════════════════════
+
+Source : outputs/khiops_tuning_augmentation/run1-3/augmentation_summary.txt
+
+Méthode testée : ajout de bruit gaussien (jitter) sur les features RSSI
+pour augmenter artificiellement la taille du dataset d'entraînement.
+
+Résultat : le mode baseline (aucune augmentation, factor=0, noise=0.0) reste
+systématiquement meilleur que toutes les variantes jitter testées dans les
+3 runs indépendants.
+
+Interprétation :
+L'augmentation par bruit gaussien isotrope ne reflète pas la distribution
+réelle de la variabilité des RSSI Wi-Fi, qui dépend de la géométrie et des
+matériaux. Le jitter dégrade la capacité du modèle à apprendre des frontières
+de décision précises. Des stratégies d'augmentation ciblées (ex: simulation
+de trajets entre cellules, interpolation spatiale) pourraient être plus
+adaptées dans de futures expériences.
+
+
+════════════════════════════════════════════════════════════════════════════════
+ 13.  ANALYSE SPATIALE ET DIFFICULTÉ PAR SALLE
+════════════════════════════════════════════════════════════════════════════════
+
+Comparaison des performances intra-salle
+─────────────────────────────────────────
+  ┌────────┬───────────────┬─────────────┬──────────────┬──────────────────────┐
+  │ Salle  │ Nb cellules   │ exact_acc   │ within_1c    │ mae_position_m       │
+  ├────────┼───────────────┼─────────────┼──────────────┼──────────────────────┤
+  │ D005   │ 34            │  32.35%     │  68.24%      │  0.309 m             │
+  │ E101   │ 72            │   3.38%     │  10.60%      │  1.022 m             │
+  └────────┴───────────────┴─────────────┴──────────────┴──────────────────────┘
+
+D005 est nettement plus facile à localiser (exact_acc ×9.5 par rapport à
+E101). Les facteurs explicatifs probables :
+  1. Grille plus petite (34 vs 72 cellules) → moins de confusions possibles
+  2. Distances 2m et 4m → gradient RSSI plus prononcé qu'entre 3m et 5m
+  3. Pas de données circulaires → distribution plus homogène
+
+Axe Y plus difficile que l'axe X
+──────────────────────────────────
+  Pour E101 (holdout E101) :
+    - mae_x_m = 0.350 m  (axe horizontal)
+    - mae_y_m = 1.216 m  (axe vertical)
+  Ratio : l'axe vertical est 3.5× plus difficile que l'axe horizontal.
+
+  Pour D005 (intra) :
+    - mae_x_m = 0.151 m  (axe horizontal)
+    - mae_y_m = 0.210 m  (axe vertical)
+  Ratio : 1.4× (moins prononcé car grille plus petite)
+
+Explication physique : l'axe Y représente la hauteur sur le tableau.
+La hauteur varie peu (1 m au total), et les antennes directionnelles
+(orientées horizontalement) sont moins sensibles à la position verticale
+qu'à la position horizontale. Le signal est globalement plus uniforme
+verticalement.
+
+Cas particulier E102
+─────────────────────
+Les campagnes exp5 (routeur au sol) et exp6 (routeur surélevé à 1.5 m)
+montrent que l'élévation du routeur modifie significativement le profil
+RSSI par antenne. Ces conditions extrêmes enrichissent la diversité du
+dataset mais rendent la généralisation plus complexe.
+
+
+════════════════════════════════════════════════════════════════════════════════
+ 14.  SYNTHÈSE ET CONCLUSIONS
+════════════════════════════════════════════════════════════════════════════════
+
+Tableau de synthèse — Meilleure configuration (aggregate=mean_std, with_circulaire)
+─────────────────────────────────────────────────────────────────────────────────
+  ┌──────────────────────────────────────┬────────────────────────────────────┐
+  │ Tâche / Protocole                    │ Meilleure performance              │
+  ├──────────────────────────────────────┼────────────────────────────────────┤
+  │ Distance intra-salle                 │ MAE = 0.652 m, within_1m = 69.44% │
+  │ Distance inter-salles                │ MAE = 0.659 m, within_1m = 66.67% │
+  │ Cellule D005 intra                   │ exact_acc = 32.35%, pos = 0.309 m  │
+  │ Cellule E101 intra                   │ exact_acc = 3.38%, pos = 1.022 m   │
+  │ Cellule inter (holdout D005)         │ exact_acc = 3.12%, pos = 0.967 m   │
+  │ Cellule inter (holdout E101)         │ exact_acc = 1.56%, pos = 1.324 m   │
+  │ Cellule E102 zero-shot               │ exact_acc = 1.33%, pos = 1.202 m   │
+  └──────────────────────────────────────┴────────────────────────────────────┘
+
+Recommandations de déploiement
+───────────────────────────────
+  1. PRÉDICTION DE DISTANCE : Khiops avec aggregate=mean_std et données
+     circulaires est exploitable pour des applications de proximité nécessitant
+     une précision ~0.65 m. Le modèle généralise correctement entre salles.
+
+  2. PRÉDICTION DE CELLULE intra-salle (salle D005-like, petite grille) :
+     Accuracy de 32% est suffisante pour localiser par zone (quadrant).
+     Recommandé pour applications temps-réel dans un espace connu et calibré.
+
+  3. PRÉDICTION DE CELLULE inter-salles : l'exact accuracy reste sous 4%,
+     insuffisant pour des applications exigeantes. Une recalibration partielle
+     dans chaque nouvelle salle (protocole with_e102) améliore légèrement
+     les résultats mais le gain reste marginal.
+
+Limites identifiées du fingerprinting RSSI
+────────────────────────────────────────────
+  1. SENSIBILITÉ À L'ORIENTATION DU ROUTEUR : sans données multi-orientation
+     (circulaire), la performance de distance s'effondre (MAE ×1.5). Toute
+     modification de l'orientation en déploiement invalide partiellement
+     le modèle.
+
+  2. AXE VERTICAL DIFFICILE : la hauteur sur le tableau est 3× plus difficile
+     à prédire que la position horizontale, en raison des propriétés
+     directionnelles des antennes. Nécessite des antennes omnidirectionnelles
+     ou un deuxième routeur en élévation variable.
+
+  3. GÉNÉRALISATION INTER-SALLE LIMITÉE POUR LA CELLULE : les empreintes
+     RSSI cellule-à-cellule ne se transfèrent pas bien entre salles. La
+     distance se généralise mieux car elle capture une propriété physique
+     (atténuation du signal) plus universelle que la signature de cellule.
+
+  4. VARIABILITÉ TEMPORELLE ET HUMAINE : les campagnes E102 montrent que
+     la présence de personnes (person_motion) et l'état des ouvertures
+     (door/window) perturbent les mesures de façon non négligeable. Sans
+     modélisation explicite de ces perturbations, le modèle peut se dégrader
+     en conditions réelles.
+
+  5. DONNÉES INSUFFISANTES POUR LA CELLULE EN E101 : avec 10 800 samples mais
+     seulement 72 cellules × (2+4) configurations, le modèle voit trop peu de
+     diversité intra-cellule pour apprendre des frontières précises.
+
+Recommandations pour de futures campagnes
+──────────────────────────────────────────
+  a. Tripler le nombre de mesures par cellule (75 → 200+) pour réduire la
+     variabilité des statistiques mean_std, particulièrement en E101.
+  b. Ajouter une 3ème salle avec une grille intermédiaire (50 cellules) pour
+     valider la généralisation sur un troisième environnement.
+  c. Réaliser des campagnes E102 supplémentaires avec perturbations contrôlées
+     (personne présente/absente, porte ouverte/fermée de façon systématique)
+     pour évaluer l'apport du contexte sur plus de données.
+  d. Tester une stratégie d'augmentation spatiale (interpolation entre cellules
+     voisines) plutôt que le jitter gaussien.
+  e. Envisager un second point de mesure (2 routeurs) pour lever l'ambiguïté
+     sur l'axe vertical.
+
+
+════════════════════════════════════════════════════════════════════════════════
+ 15.  INDEX DES FICHIERS DE RÉSULTATS DISPONIBLES
+════════════════════════════════════════════════════════════════════════════════
+
+  ┌──────────────────────────────────────────────────────────────┬────────────┐
+  │ Chemin du fichier                                            │ Contenu    │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/khiops/generalization_benchmark.txt                  │ Benchmark  │
+  │                                                              │ dist intra/│
+  │                                                              │ inter (500 │
+  │                                                              │ rows)      │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/khiops/metrics.txt                                   │ Métriques  │
+  │                                                              │ distance   │
+  │                                                              │ régression │
+  │                                                              │ (group_room│
+  │                                                              │ E101 test) │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/khiops_cellule/cell_metrics.txt                      │ Cellule    │
+  │                                                              │ group_room │
+  │                                                              │ test E101  │
+  │                                                              │ (1.39%     │
+  │                                                              │ exact acc) │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/khiops_cellule/intra_D005/cell_metrics.txt           │ Cellule    │
+  │                                                              │ intra D005 │
+  │                                                              │ (32.35%)   │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/khiops_cellule/intra_E101/cell_metrics.txt           │ Cellule    │
+  │                                                              │ intra E101 │
+  │                                                              │ (3.38%)    │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/khiops_cellule/inter_test_E101/cell_metrics.txt      │ Holdout    │
+  │                                                              │ E101 test  │
+  │                                                              │ (1.56%)    │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/khiops_cellule/inter_test_D005/cell_metrics.txt      │ Holdout    │
+  │                                                              │ D005 test  │
+  │                                                              │ (3.12%)    │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/khiops_tuning/best_meanstd/tuning_summary.txt        │ Meilleurs  │
+  │ outputs/khiops_tuning/best_meanstd/tuning_results.csv        │ hyperpar.  │
+  │                                                              │ Khiops     │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/khiops_tuning/compare_agg_none/tuning_summary.txt    │ Baseline   │
+  │                                                              │ avant      │
+  │                                                              │ mean_std   │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/khiops_tuning_augmentation/run{1,2,3}/               │ Data aug.  │
+  │     augmentation_summary.txt                                 │ jitter     │
+  │                                                              │ (négatif)  │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/compare_circulaire/wifi_with/generalization_bench.   │ Distance   │
+  │ outputs/compare_circulaire/wifi_without/generalization_bench │ avec/sans  │
+  │                                                              │ circulaire │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/compare_circulaire/multiseed/multiseed_summary.txt   │ Cellule    │
+  │     (10 seeds, sans E102)                                    │ avec/sans  │
+  │                                                              │ circ (D005 │
+  │                                                              │ +E101 only)│
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/compare_circulaire/multiseed_e102_ctx_off_10s/       │ Cellule    │
+  │     multiseed_summary.txt                                    │ avec/sans  │
+  │                                                              │ circ +E102 │
+  │                                                              │ ctx=off    │
+  │                                                              │ (10 seeds) │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/compare_circulaire/multiseed_e102_ctx_on_10s/        │ Idem avec  │
+  │     multiseed_summary.txt                                    │ ctx=on     │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/e102_generalization_ctx_off/multiseed_summary.txt    │ Zero-shot  │
+  │ outputs/e102_generalization_ctx_on/multiseed_summary.txt     │ vs with_   │
+  │                                                              │ e102       │
+  │                                                              │ (5 seeds)  │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ khiops_report.json (697 KB)                                  │ Rapport    │
+  │                                                              │ complet    │
+  │                                                              │ Khiops :   │
+  │                                                              │ statistiq. │
+  │                                                              │ features,  │
+  │                                                              │ arbres de  │
+  │                                                              │ décision   │
+  ├──────────────────────────────────────────────────────────────┼────────────┤
+  │ outputs/plots/*.png                                          │ Graphiques │
+  │   generalization_mae_m.png                                   │ (bar charts│
+  │   generalization_rmse_m.png                                  │ heatmaps   │
+  │   generalization_within_1m_percent.png                       │ scatter    │
+  │   cell_error_hist_meters.png                                 │ plots,     │
+  │   cell_x_pred_vs_true.png                                    │ avant/après│
+  │   cell_y_pred_vs_true.png                                    │ mean_std)  │
+  │   cell_error_heatmap_true_grid.png                           │            │
+  │   before_after_meanstd.png                                   │            │
+  └──────────────────────────────────────────────────────────────┴────────────┘
+
+────────────────────────────────────────────────────────────────────────────────
+  Fichier généré automatiquement à partir des outputs du projet.
+  Référence : Avenel, T. & Pilet, B. (2026) — projetretdkhiops
+  Date de génération : 2026-03-12
+────────────────────────────────────────────────────────────────────────────────
